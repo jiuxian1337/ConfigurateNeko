@@ -1,193 +1,100 @@
 package cc.configurateneko.internal;
 
-import cc.configurateneko.annotation.CommentKey;
 import org.spongepowered.configurate.CommentedConfigurationNode;
-import org.spongepowered.configurate.objectmapping.ConfigSerializable;
-import org.spongepowered.configurate.objectmapping.meta.Setting;
 
 import java.lang.reflect.Field;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
-import java.util.Collections;
-import java.util.Deque;
 import java.util.List;
 import java.util.Properties;
 
 /**
- * Injects localized comments from {@link Properties} bundles into {@link CommentedConfigurationNode}
- * and renders them safely onto YAML output (compensating for SnakeYAML's omitted node comments).
+ * Attaches comments to nodes and writes them into YAML output, since the Configurate YAML loader does not emit node comments.
  */
 public final class CommentRenderer {
 
-    private record MapEntry(int indent, String key) {}
+    private record Entry(int indent, String key) {}
 
     private CommentRenderer() {}
 
-    public static void injectComments(CommentedConfigurationNode node, Class<?> type, String prefix, Properties comments) {
-        if (comments.isEmpty()) {
-            return;
-        }
-        for (Field field : ConfigValidator.allFields(type)) {
-            Setting setting = field.getAnnotation(Setting.class);
-            if (setting == null) {
-                continue;
-            }
-            String settingKey = setting.value().isEmpty() ? field.getName() : setting.value();
-            String fullPath = prefix.isEmpty() ? settingKey : prefix + "." + settingKey;
-            CommentedConfigurationNode child = node.node(settingKey);
-
-            CommentKey commentKey = field.getAnnotation(CommentKey.class);
-            String propertyKey = commentKey != null ? commentKey.value() : fullPath;
-            String text = comments.getProperty(propertyKey);
-            if (text != null && !text.isEmpty()) {
-                child.comment(text);
-            }
-
-            if (field.getType().isAnnotationPresent(ConfigSerializable.class)) {
-                injectComments(child, field.getType(), fullPath, comments);
+    /**
+     * Sets each {@code @Setting} node's comment from the property keyed by its dotted path (e.g. {@code clear-block.interval}).
+     */
+    public static void inject(CommentedConfigurationNode node, Class<?> type, String prefix, Properties comments) {
+        for (Field field : ConfigValidator.settings(type)) {
+            String key = ConfigValidator.key(field);
+            String path = prefix.isEmpty() ? key : prefix + "." + key;
+            CommentedConfigurationNode child = node.node(key);
+            child.comment(comments.getProperty(path));
+            if (ConfigValidator.isSection(field)) {
+                inject(child, field.getType(), path, comments);
             }
         }
     }
 
     /**
-     * Inserts {@code # ...} comment lines above matching keys in SnakeYAML block-style output,
-     * safely skipping block scalars ({@code |} / {@code >}), multiline quoted strings, and list items.
+     * Inserts {@code # comment} lines above each mapping key, skipping continuation lines of multi-line quoted scalars.
      */
-    public static String renderWithComments(String yaml, CommentedConfigurationNode root) {
-        StringBuilder out = new StringBuilder(yaml.length() + 256);
-        Deque<MapEntry> stack = new ArrayDeque<>();
-        int blockScalarIndent = -1;
-        char openQuote = 0;
-
-        for (String line : yaml.split("\r?\n", -1)) {
-            if (blockScalarIndent >= 0) {
-                int indent = leadingSpaces(line);
-                if (!line.trim().isEmpty() && indent <= blockScalarIndent) {
-                    blockScalarIndent = -1;
-                } else {
-                    out.append(line).append('\n');
-                    continue;
-                }
-            }
-
-            if (openQuote != 0) {
-                openQuote = updateQuoteState(line, openQuote);
-                out.append(line).append('\n');
-                continue;
-            }
-
-            String trimmed = line.trim();
-            if (!trimmed.isEmpty() && !trimmed.startsWith("#") && !trimmed.startsWith("- ") && !"-".equals(trimmed)) {
-                int colon = findKeyColon(trimmed);
-                if (colon > 0) {
-                    int indent = leadingSpaces(line);
-                    String key = stripQuotes(trimmed.substring(0, colon).trim());
-                    while (!stack.isEmpty() && stack.peek().indent() >= indent) {
-                        stack.pop();
+    public static String render(String yaml, CommentedConfigurationNode root) {
+        StringBuilder out = new StringBuilder();
+        List<Entry> stack = new ArrayList<>();
+        char quote = 0;
+        for (String line : yaml.lines().toList()) {
+            if (quote != 0) {
+                quote = openQuote(line, quote);
+            } else {
+                String trimmed = line.strip();
+                int colon = trimmed.indexOf(':');
+                if (!trimmed.startsWith("#") && !trimmed.startsWith("-") && colon > 0
+                        && (colon == trimmed.length() - 1 || trimmed.charAt(colon + 1) == ' ')) {
+                    int indent = line.indexOf(trimmed);
+                    while (!stack.isEmpty() && stack.get(stack.size() - 1).indent() >= indent) {
+                        stack.remove(stack.size() - 1);
                     }
-                    stack.push(new MapEntry(indent, key));
-
-                    CommentedConfigurationNode node = resolvePath(root, stack);
-                    if (!node.virtual() && node.comment() != null) {
-                        String pad = line.substring(0, indent);
-                        for (String commentLine : node.comment().split("\n")) {
-                            out.append(pad).append("# ").append(commentLine).append('\n');
+                    stack.add(new Entry(indent, unquote(trimmed.substring(0, colon))));
+                    CommentedConfigurationNode node = root;
+                    for (Entry entry : stack) {
+                        node = node.node(entry.key());
+                    }
+                    if (node.comment() != null) {
+                        for (String comment : node.comment().split("\n")) {
+                            out.append(" ".repeat(indent)).append("# ").append(comment).append('\n');
                         }
                     }
-
-                    String afterColon = trimmed.substring(colon + 1).trim();
-                    if (isBlockScalarIndicator(afterColon)) {
-                        blockScalarIndent = indent;
-                    } else if (!afterColon.isEmpty()) {
-                        openQuote = updateQuoteState(afterColon, (char) 0);
-                    }
+                    quote = openQuote(trimmed.substring(colon + 1).strip(), (char) 0);
                 }
             }
             out.append(line).append('\n');
         }
-
-        if (out.length() > 0 && out.charAt(out.length() - 1) == '\n') {
-            out.setLength(out.length() - 1);
-        }
         return out.toString();
     }
 
-    private static CommentedConfigurationNode resolvePath(CommentedConfigurationNode root, Deque<MapEntry> stack) {
-        List<MapEntry> ordered = new ArrayList<>(stack);
-        Collections.reverse(ordered);
-        CommentedConfigurationNode cur = root;
-        for (MapEntry entry : ordered) {
-            cur = cur.node(entry.key());
-        }
-        return cur;
-    }
-
-    private static int leadingSpaces(String line) {
-        int indent = 0;
-        while (indent < line.length() && line.charAt(indent) == ' ') {
-            indent++;
-        }
-        return indent;
-    }
-
-    private static int findKeyColon(String trimmed) {
-        char quote = 0;
-        for (int i = 0; i < trimmed.length(); i++) {
-            char c = trimmed.charAt(i);
-            if (quote == 0) {
-                if (c == '\'' || c == '"') {
-                    quote = c;
-                } else if (c == ':') {
-                    if (i > 0 && (i == trimmed.length() - 1 || trimmed.charAt(i + 1) == ' ')) {
-                        return i;
-                    }
-                }
-            } else if (c == quote) {
-                if (quote == '"' && i > 0 && trimmed.charAt(i - 1) == '\\') {
-                    continue;
-                }
-                if (quote == '\'' && i + 1 < trimmed.length() && trimmed.charAt(i + 1) == '\'') {
-                    i++;
-                    continue;
-                }
-                quote = 0;
-            }
-        }
-        return -1;
-    }
-
-    private static boolean isBlockScalarIndicator(String value) {
-        return value.startsWith("|") || value.startsWith(">");
-    }
-
-    private static char updateQuoteState(String text, char currentQuote) {
-        char quote = currentQuote;
+    /**
+     * Returns the quote character still open at the end of {@code text}, or {@code 0} if none.
+     */
+    private static char openQuote(String text, char quote) {
         for (int i = 0; i < text.length(); i++) {
             char c = text.charAt(i);
             if (quote == 0) {
-                if ((c == '\'' || c == '"') && i == 0) {
-                    quote = c;
-                } else if (c == '#') {
-                    break;
+                if (c != '\'' && c != '"') {
+                    return 0;
                 }
+                quote = c;
+            } else if (quote == '"' && c == '\\') {
+                i++;
             } else if (c == quote) {
-                if (quote == '"' && i > 0 && text.charAt(i - 1) == '\\') {
-                    continue;
-                }
                 if (quote == '\'' && i + 1 < text.length() && text.charAt(i + 1) == '\'') {
                     i++;
-                    continue;
+                } else {
+                    return 0;
                 }
-                quote = 0;
             }
         }
         return quote;
     }
 
-    private static String stripQuotes(String s) {
-        if (s.length() >= 2 && ((s.startsWith("'") && s.endsWith("'")) || (s.startsWith("\"") && s.endsWith("\"")))) {
-            return s.substring(1, s.length() - 1);
-        }
-        return s;
+    private static String unquote(String key) {
+        return key.length() >= 2 && (key.charAt(0) == '\'' || key.charAt(0) == '"') && key.charAt(key.length() - 1) == key.charAt(0)
+                ? key.substring(1, key.length() - 1)
+                : key;
     }
 }

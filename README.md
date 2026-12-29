@@ -1,41 +1,40 @@
 # ConfigurateNeko
 
-Platform-agnostic, strongly-typed YAML configuration manager built on [Sponge Configurate](https://github.com/SpongePowered/Configurate).
+Strongly-typed YAML configuration manager built on [Sponge Configurate](https://github.com/SpongePowered/Configurate). Platform-agnostic, Java 17+.
 
 ## Features
 
-- **Type-Safe Object Mapping**: `@ConfigSerializable` POJOs with lock-free `volatile` snapshot reads (`getConfig()`).
-- **Annotation & Cross-Field Validation**: Built-in `@Range`, `@DurationRange`, `@NotBlank`, `@NotNull`, `@Pattern`, plus `Validatable` / custom validators.
-- **Safe Startup & Atomic Reload**: Auto-repairs invalid annotated fields to defaults at startup, auto-backfills missing schema keys, and atomically rolls back failed reloads.
-- **Chained Schema Migrations**: Versioned `MigrationStep` pipeline with automatic `.v<old>.bak` backups.
-- **Localized Comments**: `comments_<lang>.properties` bundles with automatic dot-path fallback (`@CommentKey` optional) and block-scalar-safe YAML comment rendering.
-- **Hash-Deduplicated Hot Reload**: `WatchService` with configurable debounce, SHA-256 content-hash deduplication, and custom main-thread `Executor` dispatching.
-- **Transactional Mutations**: `mutate(...)` validates a copy before persisting atomically (`ATOMIC_MOVE`).
+- **Typed snapshots**: `@ConfigSerializable` POJOs, read lock-free via `getConfig()`.
+- **Validation**: `@Range`, `@DurationRange`, `@NotBlank`, null sections, plus cross-field checks through `Validatable`.
+- **Self-healing startup**: fields with a wrong type or failing validation are restored to their defaults individually; missing keys are written back to the file.
+- **Safe reload**: `reload()` validates a candidate first and keeps the current config on any error, returning a per-field change list.
+- **Migrations**: `MigrationStep`s run in version order on `config-version`, with a `config.yml.v<old>.bak` backup.
+- **Localized comments**: `<prefix>_<language>.properties`, keyed by dotted path (`clear-block.interval`), plus `header`.
+- **Hot reload**: file watcher with 300 ms debounce that ignores writes whose content is unchanged, dispatched on your executor.
+- **Atomic writes**: temp file + `ATOMIC_MOVE`.
 
 ## Installation
 
-### Gradle (Maven Local / JitPack)
-
 ```groovy
 repositories {
-    mavenCentral()
     maven { url 'https://jitpack.io' }
 }
 
 dependencies {
-    implementation 'com.github.jiuxian1337:ConfigurateNeko:1.0.0'
-    // or from mavenLocal():
-    // implementation 'cc.configurateneko:configurate-neko:1.0.0'
+    implementation 'com.github.jiuxian1337:ConfigurateNeko:1.1.0'
 }
 ```
 
-## Quick Start
+Relocate `cc.configurateneko`, `org.spongepowered.configurate`, `io.leangen.geantyref` and `org.yaml.snakeyaml` when shading.
+
+## Usage
+
+Every field must carry `@Setting("key")`, and the root class must declare `config-version`.
 
 ```java
 @ConfigSerializable
-public class PluginConfig implements Validatable {
+public class PluginConfig {
     @Setting("config-version")
-    @Range(min = 1, max = 100)
     private int version = 1;
 
     @Setting("language")
@@ -48,23 +47,29 @@ public class PluginConfig implements Validatable {
     @Setting("cleanup-interval")
     @DurationRange(min = "15s")
     private Duration cleanupInterval = Duration.ofMinutes(5);
-
-    @Override
-    public void validate(List<String> errors) {
-        // Cross-field checks
-    }
 }
 ```
 
 ```java
-ConfigManager<PluginConfig> configManager = ConfigManager.builder(PluginConfig.class, dataDir.resolve("config.yml"))
+ConfigManager<PluginConfig> manager = ConfigManager.builder(PluginConfig.class, dataFolder.resolve("config.yml"))
         .currentVersion(1)
-        .languageExtractor(PluginConfig::getLanguage)
-        .autoReloadExtractor(PluginConfig::isAutoReload)
-        .commentResource("comments", getClass().getClassLoader())
+        .language(PluginConfig::getLanguage)
+        .autoReload(PluginConfig::isAutoReload)
+        .comments("comments") // comments_zh_CN.properties, comments_en_US.properties
         .dispatcher(task -> Bukkit.getScheduler().runTask(plugin, task))
         .logger(plugin.getLogger())
         .build();
 
-configManager.init();
+manager.init();
+PluginConfig config = manager.getConfig();
+ConfigManager.ReloadResult result = manager.reload();
+manager.close();
+```
+
+`comments_zh_CN.properties`:
+
+```properties
+header=Plugin configuration
+language=Comment language: zh_CN / en_US
+cleanup-interval=Cleanup interval, supports ms / t / s / m / h / d
 ```

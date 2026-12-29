@@ -4,7 +4,7 @@ plugins {
 }
 
 group = 'cc.configurateneko'
-version = '1.0.0'
+version = '1.1.0'
 
 repositories {
     mavenCentral()
@@ -23,17 +23,10 @@ java {
         languageVersion = JavaLanguageVersion.of(17)
     }
     withSourcesJar()
-    withJavadocJar()
 }
 
 tasks.withType(JavaCompile).configureEach {
     options.encoding = 'UTF-8'
-    options.release.set(17)
-}
-
-tasks.withType(Javadoc).configureEach {
-    options.encoding = 'UTF-8'
-    options.addStringOption('Xdoclint:none', '-quiet')
 }
 
 test {
@@ -44,9 +37,6 @@ publishing {
     publications {
         mavenJava(MavenPublication) {
             from components.java
-            groupId = 'cc.configurateneko'
-            artifactId = 'configurate-neko'
-            version = project.version.toString()
         }
     }
 }
